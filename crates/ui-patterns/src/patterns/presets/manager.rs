@@ -1,21 +1,23 @@
 //! `PresetManager`: a dialog body for managing the presets of several kinds: a kind select over the presets of that
-//! kind, with rename and delete, and the host's own action buttons.
+//! kind, with rename and delete, the host's own action buttons and the host's own menu at the top right of the list.
 
 #[cfg(feature = "suite")]
 pub(crate) mod stories;
 
-use super::browser::PresetBrowser;
+use super::browser::{PresetBrowser, RowItems};
 use super::event::PresetEvent;
 use super::footer::PresetFooterOptions;
-use super::model::{PresetListStyle, PresetRow};
+use super::model::{PresetListStyle, PresetRow, PresetRowMenu};
 use super::source::{PresetFns, PresetSource};
 use super::state::{PresetState, PresetView};
 use super::words::PresetWords;
 use crate::buttons::IconButton;
-use crate::contract::{Bind, Entry, MemoProps, NoValue, Outcome, Pattern, PopupKind, Props, Remember as _, Show as _, ShowContainer as _, Trigger};
+use crate::contract::{
+    Bind, Entry, MemoKey, MemoProps, NoValue, Outcome, Pattern, PopupKind, Props, Remember as _, Show as _, ShowContainer as _, Trigger,
+};
 use crate::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use crate::layout_components::Stack;
-use crate::menu::{Menu, MenuItem};
+use crate::menu::{Menu, MenuItem, entry_rows};
 use crate::pickers::Select;
 use crate::runtime::env::{Env, Label};
 use crate::runtime::overlay::CloseReason;
@@ -106,24 +108,27 @@ pub struct PresetManagerTaken<G, K> {
     pub actions: Vec<usize>,
     /// The views the user picked in the gear menu, each with the kind it was picked for, in order.
     pub views: Vec<(G, PresetManagerView)>,
+    /// The values of the host's menu entries picked, in order.
+    pub menu: Vec<usize>,
 }
 
 impl<G, K> Default for PresetManagerTaken<G, K> {
     fn default() -> Self {
-        PresetManagerTaken { kind: None, events: Vec::new(), actions: Vec::new(), views: Vec::new() }
+        PresetManagerTaken { kind: None, events: Vec::new(), actions: Vec::new(), views: Vec::new(), menu: Vec::new() }
     }
 }
 
 impl<G, K> PresetManagerTaken<G, K> {
     /// Adds what a later pass took: its kind pick replaces an earlier one, its events, presses and view picks follow.
     fn absorb(&mut self, later: PresetManagerTaken<G, K>) {
-        let PresetManagerTaken { kind, events, actions, views } = later;
+        let PresetManagerTaken { kind, events, actions, views, menu } = later;
         if kind.is_some() {
             self.kind = kind;
         }
         self.views.extend(views);
         self.events.extend(events);
         self.actions.extend(actions);
+        self.menu.extend(menu);
     }
 }
 
@@ -152,9 +157,13 @@ impl<G, K> Outcome for PresetManagerOutput<G, K> {
 /// Each kind keeps its own view state in the dialog's memory. The host replaces `rows` when `taken.kind` changes.
 /// Without a `selection`, a picked row is reported in `taken.events` but is not kept selected.
 ///
-/// With [`views`](Self::views), a gear button at the top right of the list opens a menu of the views the picked kind
+/// With [`views`](Self::views), the gear button at the top right of the list opens a menu of the views the picked kind
 /// offers, the shown one checked; a pick comes out in `taken.views` with the kind it was picked for, and the host
 /// passes it back. Without, the list is one column of names.
+///
+/// With [`menu`](Self::menu) entries, the same button lists them (reset and replace, preset sets), separators
+/// included, after the views; a pick comes out in `taken.menu`. With entries and no views the button is the host's menu
+/// alone.
 #[must_use = "show the manager with `show`"]
 #[derive(Pattern, Props)]
 #[pattern(probe(PresetManager<'static, u32, u32>))]
@@ -166,6 +175,10 @@ pub struct PresetManager<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + Memo
     /// The host's buttons: a label and a tooltip each.
     #[prop]
     actions: Vec<(Label, Option<Label>)>,
+    /// The host's menu, opened from a button at the top right of the list: its entries in order, with separators
+    /// between groups. A picked entry's value comes out in `taken.menu`. Without entries the button is not shown.
+    #[prop]
+    menu: Vec<Entry<usize>>,
     /// What the list shows when `rows` is empty.
     #[prop(into)]
     empty: Option<Label>,
@@ -179,7 +192,7 @@ pub struct PresetManager<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + Memo
     /// host that reorders or replaces `kinds` binds it with `Bind::bound` and clears it instead.
     #[prop]
     selection: Option<Bind<'a, Selection<K>>>,
-    /// The views the gear menu offers for the picked kind, in its order; empty: no gear, one column of names.
+    /// The views the gear menu offers for the picked kind, in its order; empty: no views, one column of names.
     views: Vec<PresetManagerView>,
     /// The view the list shows, one of `views`.
     view: Option<PresetManagerView>,
@@ -188,6 +201,17 @@ pub struct PresetManager<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + Memo
     /// always resizable.
     #[prop]
     resizable: bool,
+    /// The host's rows of each preset's row menu, in place of the standard Rename…, Move to and Delete
+    /// (`PresetRowMenu::Host`); a chosen row comes out in `taken.events` as `PresetEvent::Menu`. A secondary click on
+    /// no row opens no menu, even while a preset is selected (`row_menu_needs_row`), and a row whose rows hold no item
+    /// opens none. A secondary click selects the row it lands on when the host binds a `selection`.
+    #[prop(func = "Fn(&K) -> Vec<Entry<String>>")]
+    row_items: Option<RowItems<'a, K>>,
+    /// The version of what `row_items` reads ([`PresetBrowser::host_version`]): the host gives a new one whenever the
+    /// rows would answer differently, and the list repaints its last run while it holds. Without one, a manager with
+    /// `row_items` runs its list in every pass.
+    #[prop]
+    host_version: Option<u64>,
 }
 
 impl<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + MemoProps + 'static> PresetManager<'a, G, K> {
@@ -200,17 +224,20 @@ impl<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + MemoProps + 'static> Pre
             kind,
             source,
             actions: Vec::new(),
+            menu: Vec::new(),
             empty: None,
             open: None,
             selection: None,
             views: Vec::new(),
             view: None,
             resizable: false,
+            row_items: None,
+            host_version: None,
         }
     }
 
     /// The views the picked kind offers in the gear menu, in its order, with `view` shown (the first offered when
-    /// `view` is not one of them). Without views the manager has no gear and shows one column of names.
+    /// `view` is not one of them). Without views the manager has no views menu and shows one column of names.
     pub fn views(mut self, offered: Vec<PresetManagerView>, view: PresetManagerView) -> Self {
         self.view = if offered.contains(&view) { Some(view) } else { offered.first().copied() };
         self.views = offered;
@@ -219,7 +246,22 @@ impl<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + MemoProps + 'static> Pre
 
     /// Shows the manager.
     pub fn show(self, ui: &mut Ui) -> PresetManagerOutput<G, K> {
-        let PresetManager { title, kinds, mut kind, source, actions, empty, open, mut selection, views, view, resizable } = self;
+        let PresetManager {
+            title,
+            kinds,
+            mut kind,
+            source,
+            actions,
+            menu,
+            empty,
+            open,
+            mut selection,
+            views,
+            view,
+            resizable,
+            row_items,
+            host_version,
+        } = self;
         let env = Env::of(ui);
         let words = env.words::<PresetWords>();
         let empty = empty.unwrap_or_else(|| words.manager_empty.clone());
@@ -244,8 +286,9 @@ impl<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + MemoProps + 'static> Pre
             })
             .chain(std::iter::once(FooterButton::new(words.done.clone(), DialogRole::Accept)));
 
-        // The view picked in the gear menu, in either run of the body.
+        // The view picked in the gear menu and the entry picked in the host's menu, in either run of the body.
         let picked_view = Cell::new(None);
+        let menu_pick = Cell::new(None);
         let mut dialog = Dialog::new(title.clone()).buttons(buttons);
         if resizable {
             // The list owns the scroll and takes the room the dialog has, so a resize reflows it.
@@ -293,23 +336,40 @@ impl<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + MemoProps + 'static> Pre
                         // A view fixes the thumbnail size, so the footer's size slider would change nothing.
                         .footer(PresetFooterOptions::new().can_delete(true).slider(view.is_none()));
                     let browser = match view {
+                        Some(shown) => shown.browse(browser),
+                        None if resizable => browser.view_lock(PresetView::List),
+                        None => browser.view_lock(PresetView::List).max_rows(LIST_ROWS),
+                    };
+                    let browser = if view.is_none() && menu.is_empty() {
+                        browser.toolbar(false)
+                    } else {
                         // The toolbar holds only the gear, at its reading end: the top right of the list.
-                        Some(shown) => shown.browse(browser).toolbar(true).search(false).tools(|ui: &mut Ui| {
-                            let gear = IconButton::new(IconId::new("settings"))
-                                .label(words.manager_options.clone())
-                                .tooltip(words.manager_options.clone())
-                                .popup(PopupKind::Menu)
-                                .show(ui);
-                            let _ = Menu::new(words.manager_options.clone()).opened_by(&gear, Trigger::Click).show(ui, |ui, _| {
+                        browser.toolbar(true).search(false).tools(|ui: &mut Ui| {
+                            let name = if view.is_some() { words.manager_options.clone() } else { words.menu.clone() };
+                            let gear =
+                                IconButton::new(IconId::new("settings")).label(name.clone()).tooltip(name.clone()).popup(PopupKind::Menu).show(ui);
+                            let _ = Menu::new(name).opened_by(&gear, Trigger::Click).show(ui, |ui, _| {
                                 for each in &views {
                                     if MenuItem::new(each.label(&words).clone()).radio_mark(Some(*each) == view).show(ui).ran {
                                         picked_view.set(Some(*each));
                                     }
                                 }
+                                if view.is_some() && !menu.is_empty() {
+                                    entry_rows::<usize>(ui, &[Entry::separator()]);
+                                }
+                                if let Some(value) = entry_rows(ui, &menu).and_then(|at| menu.get(at)).and_then(Entry::value) {
+                                    menu_pick.set(Some(*value));
+                                }
                             });
-                        }),
-                        None if resizable => browser.view_lock(PresetView::List).toolbar(false),
-                        None => browser.view_lock(PresetView::List).toolbar(false).max_rows(LIST_ROWS),
+                        })
+                    };
+                    let browser = match row_items.as_ref() {
+                        Some(items) => browser.row_menu(PresetRowMenu::Host).row_menu_needs_row(true).row_items(move |key: &K| items.items(key)),
+                        None => browser,
+                    };
+                    let browser = match host_version {
+                        Some(version) => browser.host_version(version),
+                        None => browser,
                     };
                     match selection.as_mut() {
                         Some(selection) => browser.selection(selection.reborrowed()),
@@ -331,7 +391,13 @@ impl<'a, G: Value, K: Clone + Eq + Hash + Send + Sync + MemoProps + 'static> Pre
         PresetManagerOutput {
             response: shown.output.response,
             closed: shown.output.closed,
-            taken: PresetManagerTaken { kind: kind_pick, events, actions, views: shown_kind.zip(picked_view.get()).into_iter().collect() },
+            taken: PresetManagerTaken {
+                kind: kind_pick,
+                events,
+                actions,
+                views: shown_kind.zip(picked_view.get()).into_iter().collect(),
+                menu: menu_pick.get().into_iter().collect(),
+            },
         }
     }
 }
@@ -367,6 +433,14 @@ pub struct HostedPresetManager<G> {
     actions: Vec<(Label, Option<Label>)>,
     /// The views each kind offers and the one it shows.
     views: Vec<KindViews<G>>,
+    menu: Vec<Entry<usize>>,
+    /// The rows of every preset's row menu; empty keeps the standard menu.
+    row_items: Vec<Entry<String>>,
+    /// The version of `row_items`: a hash of them, so it is new with each change of them, and a manager closed and
+    /// opened again with other rows gives another one than the list's last run holds.
+    rows_version: u64,
+    /// The selected presets by index, while the manager has its own row menu.
+    selection: Selection<usize>,
     queued: PresetManagerTaken<G, usize>,
 }
 
@@ -395,12 +469,20 @@ impl<G: Value> HostedPresetManager<G> {
             rows: None,
             actions: Vec::new(),
             views: Vec::new(),
+            menu: Vec::new(),
+            row_items: Vec::new(),
+            rows_version: 0,
+            selection: Selection::default(),
             queued: PresetManagerTaken::default(),
         }
     }
 
-    /// Sets the names of the picked kind's presets.
+    /// Sets the names of the picked kind's presets. New names clear the selection, since its indices named the old
+    /// ones.
     pub fn names(&mut self, names: Vec<String>) {
+        if names != self.names {
+            self.selection = Selection::default();
+        }
         self.names = names;
         self.rows = None;
     }
@@ -409,7 +491,8 @@ impl<G: Value> HostedPresetManager<G> {
     /// every view but Text Only, and without views too (a row's `preview_face` as the thumbnail, or else its `icon`
     /// in the thumbnail's place). Their labels are the names.
     pub fn rows(&mut self, rows: Vec<PresetRow<usize>>) {
-        self.names = rows.iter().map(|row| row.label.clone()).collect();
+        // Through `names`, so the selection follows the rows as it follows names.
+        self.names(rows.iter().map(|row| row.label.clone()).collect());
         self.rows = Some(rows);
     }
 
@@ -448,10 +531,30 @@ impl<G: Value> HostedPresetManager<G> {
         }
     }
 
+    /// Sets the rows of every preset's row menu, in place of the standard Rename…, Move to and Delete
+    /// ([`PresetManager::row_items`]): a chosen row comes out in [`PresetManagerTaken::events`] as
+    /// `PresetEvent::Menu` with the preset's index. With rows, the manager keeps a selection: a click or a secondary
+    /// click selects the row it lands on, and a secondary click on no row opens no menu. Empty (the default) keeps the
+    /// standard menu and drops the selection.
+    pub fn row_items(&mut self, items: Vec<Entry<String>>) {
+        if items.is_empty() {
+            self.selection = Selection::default();
+        }
+        // The low half of the key: the list keys the version as a `u64`.
+        self.rows_version = MemoKey::of(&items) as u64;
+        self.row_items = items;
+    }
+
     /// Sets the host's footer buttons: a label and a tooltip each. A press is reported by its index in
     /// [`PresetManagerTaken::actions`].
     pub fn actions(&mut self, actions: Vec<(Label, Option<Label>)>) {
         self.actions = actions;
+    }
+
+    /// Sets the host's menu entries, with separators between groups. A pick is reported by the entry's value in
+    /// [`PresetManagerTaken::menu`]. Without entries the menu button is not shown.
+    pub fn menu(&mut self, menu: Vec<Entry<usize>>) {
+        self.menu = menu;
     }
 
     /// The kind the manager shows.
@@ -474,7 +577,7 @@ impl<G: Value + Send + Serialize + DeserializeOwned + 'static> StackDialog for H
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
-        let HostedPresetManager { title, kinds, kind, names, rows, actions, views, queued, .. } = self;
+        let HostedPresetManager { title, kinds, kind, names, rows, actions, views, menu, row_items, rows_version, selection, queued, .. } = self;
         let source = match rows {
             Some(rows) => PresetSource::listed(rows.as_slice()),
             None => PresetSource::new(&*names, PresetFns::new(name_rows)),
@@ -482,12 +585,21 @@ impl<G: Value + Send + Serialize + DeserializeOwned + 'static> StackDialog for H
         // The kind shown in this pass, before a kind picked in it applies: a view picked in the pass is that kind's.
         let shown_kind = kind.clone();
         let kind_views = views.iter().find(|views| views.kind == shown_kind).map(|views| (views.offered.clone(), views.shown));
-        let mut manager =
-            PresetManager::new(title.clone(), kinds, Bind::bound(&mut *kind), &source).actions(actions.clone()).resizable(!views.is_empty());
+        let mut manager = PresetManager::new(title.clone(), kinds, Bind::bound(&mut *kind), &source)
+            .actions(actions.clone())
+            .menu(menu.clone())
+            .resizable(!views.is_empty());
         if let Some((offered, shown)) = kind_views {
             manager = manager.views(offered, shown);
         }
+        let items: &Vec<Entry<String>> = row_items;
+        if !items.is_empty() {
+            manager = manager.selection(Bind::bound(&mut *selection)).row_items(move |_: &usize| items.clone()).host_version(*rows_version);
+        }
         let out = manager.show(ui);
+        if out.taken.kind.is_some() {
+            *selection = Selection::default();
+        }
         for (picked_for, view) in &out.taken.views {
             if let Some(views) = views.iter_mut().find(|views| views.kind == *picked_for && views.offered.contains(view)) {
                 views.shown = *view;
@@ -512,16 +624,21 @@ impl<G: Value + Send + Serialize + DeserializeOwned + 'static> StackDialog for H
                 Some(serde_json::json!({ "kind": serde_json::to_value(&views.kind).ok()?, "view": views.shown, "offered": views.offered }))
             })
             .collect();
-        Some(serde_json::json!({
+        let mut fields = serde_json::json!({
             "kind": serde_json::to_value(&self.kind).ok()?,
             "rows": self.names,
             "view": self.view(&self.kind),
             "views": views,
-        }))
+        });
+        if !self.row_items.is_empty() {
+            fields["selected"] = serde_json::Value::from(self.selection.items.clone());
+        }
+        Some(fields)
     }
 
     /// `kind` picks the kind; `view` sets the picked kind's view (`"text_only"`, `"small_thumbnail"`,
-    /// `"large_thumbnail"`, `"small_list"`, `"large_list"`), one the kind offers.
+    /// `"large_thumbnail"`, `"small_list"`, `"large_list"`), one the kind offers; `menu` picks the enabled menu entry of
+    /// that value, as a click on it does.
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: serde_json::Value) -> Result<(), String> {
         if field == "view" {
             let view = serde_json::from_value::<PresetManagerView>(value.clone()).map_err(|_| format!("`view` can't take {value}"))?;
@@ -534,6 +651,15 @@ impl<G: Value + Send + Serialize + DeserializeOwned + 'static> StackDialog for H
                 Err(offered) => Err(format!("`view` can't take {value}: the picked kind offers {}", serde_json::json!(offered))),
             };
         }
+        if field == "menu" {
+            let picked = value.as_u64().and_then(|at| usize::try_from(at).ok());
+            let entry = picked.and_then(|at| self.menu.iter().find(|entry| entry.is_enabled() && entry.value() == Some(&at)));
+            let Some(at) = entry.and_then(Entry::value).copied() else {
+                return Err(format!("`menu` can't take {value}: no enabled menu entry has that value"));
+            };
+            self.queued.menu.push(at);
+            return Ok(());
+        }
         if field != "kind" {
             return Err(format!("unknown field `{field}`"));
         }
@@ -545,20 +671,26 @@ impl<G: Value + Send + Serialize + DeserializeOwned + 'static> StackDialog for H
         };
         self.kind = kind.clone();
         self.queued.kind = Some(kind);
+        self.selection = Selection::default();
         Ok(())
     }
 
-    /// Sets every field or none. A refused batch puts back the kind, every kind's view and what was queued for
-    /// [`take`](HostedPresetManager::take), which the fields alone cannot: they report one kind's view.
+    /// Sets every field or none. A refused batch puts back the kind, the selection, every kind's view and what was
+    /// queued for [`take`](HostedPresetManager::take), which the fields alone cannot: they report one kind's view, and
+    /// the default would restore by setting `kind` again, which clears the selection. Neither `selected` nor a menu
+    /// pick is a field to set back.
     fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, serde_json::Value)]) -> Result<(), String> {
-        let (kind, views) = (self.kind.clone(), self.views.clone());
-        let (queued_kind, queued_views) = (self.queued.kind.clone(), self.queued.views.len());
+        let (kind, views, selection) = (self.kind.clone(), self.views.clone(), self.selection.clone());
+        let queued_kind = self.queued.kind.clone();
+        let (queued_views, queued_menu) = (self.queued.views.len(), self.queued.menu.len());
         let refusal = fields.iter().find_map(|(field, value)| self.set_json_field(ctx, field, value.clone()).err());
         let Some(refusal) = refusal else { return Ok(()) };
         self.kind = kind;
         self.views = views;
+        self.selection = selection;
         self.queued.kind = queued_kind;
         self.queued.views.truncate(queued_views);
+        self.queued.menu.truncate(queued_menu);
         Err(refusal)
     }
 }
